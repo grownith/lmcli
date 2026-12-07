@@ -1,0 +1,22 @@
+{
+	"version": "2.0.0",
+	"tasks": [
+		{
+			"label": "lmcli: Build and install VSIX",
+			"type": "npm",
+			"script": "install-local",
+			"group": {
+				"kind": "build",
+				"isDefault": true
+			},
+			"problemMatcher": ["$eslint-stylish"]
+		},
+		{
+			"label": "lmcli: Build VSIX",
+			"type": "npm",
+			"script": "package",
+			"group": "build",
+			"problemMatcher": ["$eslint-stylish"]
+		}
+	]
+}

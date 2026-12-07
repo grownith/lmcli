@@ -31,6 +31,7 @@ const SYSTEM_PROMPT = 'You are running as the model behind VS Code chat. You hav
  *   sessionId: string | undefined,
  *   result: any,
  *   modelId: string,
+ *   windowKey: string,
  *   lastUsage: any,
  *   stderr: string,
  *   configPath: string,
@@ -58,6 +59,46 @@ function splitArgs(rawArgs) {
 	return args;
 }
 
+// Not in the published @types/vscode; present at runtime and rendered by Copilot Chat as a collapsible block.
+/** @type {(new (value: string, id?: string) => any) | undefined} */
+const ThinkingPart = /** @type {any} */ (vscode).LanguageModelThinkingPart;
+
+// Copilot echoes data parts with this mime type back in later assistant messages, encoded as `<modelId>\<marker>`.
+const STATEFUL_MARKER_MIME = 'stateful_marker';
+const CLI_COMMAND_RE = /<lmcli-command>\s*\/([\w-]+)\s*<\/lmcli-command>/;
+
+/**
+ * @param {string} modelId
+ * @param {string} sessionId
+ */
+function statefulMarkerPart(modelId,sessionId) {
+	return new vscode.LanguageModelDataPart(Buffer.from(`${modelId}\\${sessionId}`,'utf8'),STATEFUL_MARKER_MIME);
+}
+
+/**
+ * The CLI session id from the newest stateful marker at or before `upTo`, if VS Code kept one.
+ * @param {readonly vscode.LanguageModelChatRequestMessage[]} messages
+ * @param {number} upTo
+ */
+function findSessionMarker(messages,upTo) {
+	for(let i = upTo;i >= 0;i--)
+	{
+		if(messages[i].role !== vscode.LanguageModelChatMessageRole.Assistant)
+			continue;
+		for(const part of messages[i].content)
+		{
+			if(!(part instanceof vscode.LanguageModelDataPart) || part.mimeType !== STATEFUL_MARKER_MIME)
+				continue;
+			const value = Buffer.from(part.data).toString('utf8');
+			const sep = value.indexOf('\\');
+			const sessionId = sep >= 0 ? value.slice(sep + 1) : value;
+			if(/^[\w-]+$/.test(sessionId))
+				return sessionId;
+		}
+	}
+	return undefined;
+}
+
 /**
  * @param {unknown} part
  * @returns {string}
@@ -65,6 +106,9 @@ function splitArgs(rawArgs) {
 function flattenPart(part) {
 	if(part instanceof vscode.LanguageModelTextPart)
 		return part.value;
+
+	if(ThinkingPart && part instanceof ThinkingPart)
+		return '';
 
 	if(part instanceof vscode.LanguageModelDataPart)
 		return isTextMime(part.mimeType) ? Buffer.from(part.data).toString('utf8') : (attachmentBlock(part) ? `[${part.mimeType} attachment]` : '');
@@ -196,6 +240,27 @@ function usagePart(usage) {
 	},'usage');
 }
 
+/** @param {string} value e.g. `18.6k`, `1m`, `950` */
+function parseTokenCount(value) {
+	const match = /^([\d.]+)\s*([km]?)$/i.exec(value.trim());
+	if(!match)
+		return 0;
+	const unit = match[2].toLowerCase();
+	return Math.round(Number(match[1]) * (unit === 'm' ? 1000000 : unit === 'k' ? 1000 : 1));
+}
+
+/**
+ * Reads `**Tokens:** 18.6k / 1m (2%)` from the CLI's `/context` output.
+ * @param {string} text
+ */
+function parseContextText(text) {
+	const match = /Tokens:\**\s*([\d.]+\s*[km]?)\s*\/\s*([\d.]+\s*[km]?)\s*\(/i.exec(text);
+	if(!match)
+		return undefined;
+	const limit = parseTokenCount(match[2]);
+	return limit > 0 ? {used: parseTokenCount(match[1]),limit} : undefined;
+}
+
 function getConfig() {
 	const config = vscode.workspace.getConfiguration('lmcli');
 	return {
@@ -305,32 +370,72 @@ async function activate(context) {
 	statusItem.name = 'Claude CLI usage';
 	context.subscriptions.push(statusItem);
 
-	async function loadModels() {
+	const LONG_CONTEXT = 1000000;
+
+	/** @param {any} m model entry from the CLI initialize response */
+	function supportsLongContext(m) {
+		const base = contextWindows[m.value];
+		// The CLI accepts `[1m]` on any model, so Haiku is excluded by name.
+		return !!base && base < LONG_CONTEXT && !/haiku/i.test(`${m.resolvedModel ?? m.value}`);
+	}
+
+	/**
+	 * Picker options (not in @types/vscode); `group` places them in VS Code's effort and context sections,
+	 * and the choices arrive in `options.modelConfiguration`.
+	 * @param {any} m model entry from the CLI initialize response
+	 */
+	function configurationSchema(m) {
+		/** @type {Record<string,any>} */
+		const properties = {};
+		const levels = Array.isArray(m.supportedEffortLevels) ? m.supportedEffortLevels.filter((/** @type {unknown} */ l) => typeof l === 'string') : [];
+		if(m.supportsEffort && levels.length > 0)
+		{
+			properties.reasoningEffort = {
+				type: 'string',
+				group: 'navigation',
+				title: 'Thinking Effort',
+				enum: levels,
+				enumItemLabels: levels.map((/** @type {string} */ l) => l === 'xhigh' ? 'Extra High' : l[0].toUpperCase() + l.slice(1)),
+				default: levels.includes('high') ? 'high' : levels[levels.length - 1]
+			};
+		}
+		if(supportsLongContext(m))
+		{
+			const base = contextWindows[m.value];
+			properties.contextSize = {
+				type: 'number',
+				group: 'tokens',
+				title: 'Context Size',
+				enum: [base,LONG_CONTEXT],
+				enumItemLabels: [formatTokens(base),'1M'],
+				enumDescriptions: ['Standard context window','Long context (`[1m]` model); may cost more beyond the standard window'],
+				default: base
+			};
+		}
+		return Object.keys(properties).length > 0 ? {configurationSchema: {properties}} : {};
+	}
+
+	/** @type {{version: string, models: any[]} | undefined} */
+	let cliInfo;
+
+	function buildModels() {
+		const version = cliInfo?.version ?? '';
 		/** @type {vscode.LanguageModelChatInformation[]} */
-		let models = [];
-		try
-		{
-			const {version,models: cliModels} = await queryCliModels();
-			models = cliModels.filter((m) => m && typeof m.value === 'string').map((m) => ({
-				id: m.value,
-				name: m.displayName || m.value,
-				family: m.resolvedModel || m.value,
-				version: version || m.resolvedModel || m.value,
-				detail: m.description,
-				tooltip: [m.description,m.resolvedModel].filter(Boolean).join(' — '),
-				maxInputTokens: contextWindows[m.value] ?? 200000,
-				maxOutputTokens: 32000,
-				capabilities: {
-					imageInput: true,
-					toolCalling: true
-				}
-			}));
-			outputChannel.appendLine(`Loaded ${models.length} models from Claude CLI ${version}: ${models.map((m) => m.id).join(', ')}`);
-		}
-		catch(error)
-		{
-			outputChannel.appendLine(`Failed to list Claude CLI models: ${error instanceof Error ? error.message : String(error)}`);
-		}
+		const models = (cliInfo?.models ?? []).filter((m) => m && typeof m.value === 'string').map((m) => ({
+			id: m.value,
+			name: m.displayName || m.value,
+			family: m.resolvedModel || m.value,
+			version: version || m.resolvedModel || m.value,
+			detail: m.description,
+			tooltip: [m.description,m.resolvedModel,contextWindows[m.value] ? `${formatTokens(contextWindows[m.value])} context` : ''].filter(Boolean).join(' — '),
+			maxInputTokens: contextWindows[m.value] ?? 200000,
+			maxOutputTokens: 32000,
+			capabilities: {
+				imageInput: true,
+				toolCalling: true
+			},
+			...configurationSchema(m)
+		}));
 
 		// Always offer the CLI default so the provider stays usable if listing fails.
 		if(models.length === 0)
@@ -350,6 +455,85 @@ async function activate(context) {
 			});
 		}
 		return models;
+	}
+
+	function publishModels() {
+		modelsPromise = Promise.resolve(buildModels());
+		onDidChangeModels.fire(undefined);
+	}
+
+	/**
+	 * Headless `/context` (no API call, no cost) for a model, or for a stored session when `sessionId` is given.
+	 * @param {string} model
+	 * @param {string} [sessionId]
+	 */
+	async function queryContext(model,sessionId) {
+		const {cliPath,cwd} = getConfig();
+		const args = ['-p','/context','--output-format=json','--no-session-persistence'];
+		if(sessionId)
+			args.push('--resume',sessionId);
+		if(model !== 'default')
+			args.push('--model',model);
+		const result = await execa(cliPath,args,{cwd,reject: false,timeout: 60000});
+		try
+		{
+			return parseContextText(String(JSON.parse(String(result.stdout)).result ?? ''));
+		}
+		catch
+		{
+			return undefined;
+		}
+	}
+
+	/** @param {string} model */
+	async function queryContextWindow(model) {
+		return (await queryContext(model))?.limit ?? 0;
+	}
+
+	const PROBED_VERSION_KEY = 'lmcli.contextProbeVersion';
+	let probing = false;
+
+	/** Queries every model's context window once per CLI version, then republishes the models. */
+	async function probeContextWindows() {
+		const version = cliInfo?.version;
+		if(probing || !version || context.globalState.get(PROBED_VERSION_KEY) === version)
+			return;
+		probing = true;
+		try
+		{
+			const queue = (cliInfo?.models ?? []).map((m) => m?.value).filter((v) => typeof v === 'string');
+			async function worker() {
+				for(let model = queue.shift();model !== undefined;model = queue.shift())
+				{
+					const size = await queryContextWindow(model);
+					if(size > 0)
+						contextWindows[model] = size;
+				}
+			}
+			await Promise.all([worker(),worker(),worker()]);
+			await context.globalState.update(CONTEXT_WINDOW_KEY,contextWindows);
+			await context.globalState.update(PROBED_VERSION_KEY,version);
+			outputChannel.appendLine(`Context windows: ${Object.entries(contextWindows).map(([k,v]) => `${k}=${formatTokens(v)}`).join(', ')}`);
+			publishModels();
+		}
+		finally
+		{
+			probing = false;
+		}
+	}
+
+	async function loadModels() {
+		try
+		{
+			cliInfo = await queryCliModels();
+			outputChannel.appendLine(`Loaded ${cliInfo.models.length} models from Claude CLI ${cliInfo.version}`);
+			void probeContextWindows();
+		}
+		catch(error)
+		{
+			outputChannel.appendLine(`Failed to list Claude CLI models: ${error instanceof Error ? error.message : String(error)}`);
+		}
+		return buildModels();
 	}
 
 	function refreshModels() {
@@ -563,7 +747,7 @@ async function activate(context) {
 		const child = execa(cliPath,runArgs,{cwd,reject: false,buffer: false,stripFinalNewline: false,env: {MCP_TOOL_TIMEOUT: String(TOOL_WAIT_MS)}});
 		/** @type {CliRun} */
 		const run = {
-			id,child,tools,queue: [],waiter: undefined,pending: new Map(),resumeId,sessionId: resumeId,result: undefined,modelId: '',lastUsage: undefined,
+			id,child,tools,queue: [],waiter: undefined,pending: new Map(),resumeId,sessionId: resumeId,result: undefined,modelId: '',windowKey: '',lastUsage: undefined,
 			stderr: '',configPath,idleTimer: undefined,killTimer: undefined,active: false,stopping: false,done: false
 		};
 		runs.set(id,run);
@@ -654,6 +838,8 @@ async function activate(context) {
 					const part = usagePart(run.lastUsage);
 					if(part)
 						progress.report(part);
+					if(run.sessionId)
+						progress.report(statefulMarkerPart(run.modelId,run.sessionId));
 					run.idleTimer = setTimeout(() => {
 						outputChannel.appendLine(`No tool result from VS Code after ${TOOL_WAIT_MS / 60000} minutes; stopping run ${run.id}`);
 						stopRun(run);
@@ -677,6 +863,8 @@ async function activate(context) {
 					const delta = event.event?.delta;
 					if(event.event?.type === 'content_block_delta' && delta?.type === 'text_delta' && delta.text)
 						report(delta.text);
+					else if(event.event?.type === 'content_block_delta' && delta?.type === 'thinking_delta' && delta.thinking && ThinkingPart)
+						progress.report(new ThinkingPart(delta.thinking,`${run.id}:${event.event.index ?? 0}`));
 					else if(event.event?.type === 'content_block_start' && event.event.content_block?.type === 'text' && reply && !reply.endsWith('\n'))
 						report('\n\n');
 				}
@@ -715,9 +903,21 @@ async function activate(context) {
 			report(result.result);
 
 		recordUsage(run,result);
-		const part = usagePart(run.lastUsage ?? result.usage);
+		let part = usagePart(run.lastUsage ?? result.usage);
+		// Local commands (/context, /compact, ...) make no API call, so take the count from /context instead.
+		if(!part)
+		{
+			const counted = parseContextText(String(result.result ?? '')) ?? (run.sessionId && !token.isCancellationRequested ? await queryContext(run.windowKey,run.sessionId) : undefined);
+			if(counted)
+			{
+				recordContext(run,counted);
+				part = usagePart({input_tokens: counted.used});
+			}
+		}
 		if(part)
 			progress.report(part);
+		if(run.sessionId)
+			progress.report(statefulMarkerPart(run.modelId,run.sessionId));
 
 		rememberSession(replyKey(reply),run.sessionId ?? '');
 	}
@@ -730,16 +930,16 @@ async function activate(context) {
 	function recordUsage(run,result) {
 		const modelUsage = result.modelUsage && typeof result.modelUsage === 'object' ? Object.values(result.modelUsage) : [];
 		const windowSize = Math.max(0,...modelUsage.map((/** @type {any} */ m) => Number(m?.contextWindow) || 0));
-		if(windowSize > 0 && contextWindows[run.modelId] !== windowSize)
+		if(windowSize > 0 && contextWindows[run.windowKey] !== windowSize)
 		{
-			contextWindows[run.modelId] = windowSize;
+			contextWindows[run.windowKey] = windowSize;
 			void context.globalState.update(CONTEXT_WINDOW_KEY,contextWindows);
-			refreshModels();
+			publishModels();
 		}
 
 		const usage = result.usage ?? {};
 		const used = contextTokens(run.lastUsage ?? usage);
-		const limit = windowSize || contextWindows[run.modelId] || 0;
+		const limit = windowSize || contextWindows[run.windowKey] || 0;
 		const parts = [];
 		if(used)
 			parts.push(`context ${formatTokens(used)}${limit ? ` / ${formatTokens(limit)} (${Math.round(used / limit * 100)}%)` : ''}`);
@@ -767,13 +967,30 @@ async function activate(context) {
 			cacheWrite: usage.cache_creation_input_tokens ?? 0,
 			cost: typeof result.total_cost_usd === 'number' ? result.total_cost_usd : undefined,
 			seconds: result.duration_ms ? result.duration_ms / 1000 : undefined,
-			turns: result.num_turns
+			turns: result.num_turns,
+			at: Date.now()
 		};
-		statusItem.text = `$(pulse) ${used ? formatTokens(used) : '?'}${limit ? ` / ${formatTokens(limit)}` : ''}`;
-		renderTooltip();
-		statusItem.show();
+		saveShared();
+		renderStatus();
 		void refreshPlanUsage();
 		return line;
+	}
+
+	/**
+	 * Applies a `/context` reading to the model's window and the usage popup.
+	 * @param {CliRun} run
+	 * @param {{used: number, limit: number}} counted
+	 */
+	function recordContext(run,counted) {
+		if(contextWindows[run.windowKey] !== counted.limit)
+		{
+			contextWindows[run.windowKey] = counted.limit;
+			void context.globalState.update(CONTEXT_WINDOW_KEY,contextWindows);
+			publishModels();
+		}
+		lastTurn = {...lastTurn,modelId: run.modelId,used: counted.used,limit: counted.limit,at: Date.now()};
+		saveShared();
+		renderStatus();
 	}
 
 	/** @type {any} */
@@ -781,7 +998,45 @@ async function activate(context) {
 	/** @type {{label: string, percent: number, resets: string}[]} */
 	let planQuota = [];
 	let planQuotaError = '';
+	/** @type {string[]} */
+	let planDrivers = [];
+	let planSummary = '';
+	let planAt = 0;
 	let planQuotaBusy = false;
+
+	// VS Code pushes globalState changes to every window's extension host, so this is shared live across windows.
+	const USAGE_STATE_KEY = 'lmcli.usageState';
+	const PLAN_FRESH_MS = 5 * 60 * 1000;
+	let lastSharedJson = '';
+
+	function saveShared() {
+		const shared = {lastTurn,planQuota,planDrivers,planSummary,planAt};
+		lastSharedJson = JSON.stringify(shared);
+		void context.globalState.update(USAGE_STATE_KEY,shared);
+	}
+
+	function loadShared() {
+		const shared = context.globalState.get(USAGE_STATE_KEY);
+		if(!shared || typeof shared !== 'object')
+			return;
+		const json = JSON.stringify(shared);
+		if(json === lastSharedJson)
+			return;
+		lastSharedJson = json;
+		/** @type {any} */
+		const s = shared;
+		if(s.lastTurn && (!lastTurn || (s.lastTurn.at ?? 0) >= (lastTurn.at ?? 0)))
+			lastTurn = s.lastTurn;
+		if(Array.isArray(s.planQuota) && (s.planAt ?? 0) >= planAt)
+		{
+			planQuota = s.planQuota;
+			planDrivers = Array.isArray(s.planDrivers) ? s.planDrivers : [];
+			planSummary = typeof s.planSummary === 'string' ? s.planSummary : '';
+			planAt = s.planAt ?? 0;
+			planQuotaError = '';
+		}
+		renderStatus();
+	}
 
 	/** @param {number} percent */
 	function bar(percent) {
@@ -789,36 +1044,74 @@ async function activate(context) {
 		return '█'.repeat(filled) + '░'.repeat(10 - filled);
 	}
 
-	function renderTooltip() {
+	/** @param {number} at */
+	function clock(at) {
+		return new Date(at).toLocaleTimeString([],{hour: '2-digit',minute: '2-digit'});
+	}
+
+	/** @param {string} text */
+	function escapeMd(text) {
+		return text.replace(/[\\`*_[\]|<>]/g,'\\$&');
+	}
+
+	function renderStatus() {
+		const parts = [];
+		if(lastTurn?.used)
+			parts.push(lastTurn.limit ? `${formatTokens(lastTurn.used)}/${formatTokens(lastTurn.limit)}` : formatTokens(lastTurn.used));
+		const week = planQuota.find((q) => /week/i.test(q.label));
+		if(week)
+			parts.push(`${week.percent}%`);
+		statusItem.text = `$(pulse) ${parts.length > 0 ? parts.join(' · ') : 'Claude'}`;
+
 		const md = new vscode.MarkdownString('',true);
 		md.isTrusted = {enabledCommands: ['lmcli.refreshUsage']};
 		md.supportThemeIcons = true;
+
 		md.appendMarkdown('**$(pulse) Claude CLI**\n\n');
 		if(lastTurn)
 		{
 			const t = lastTurn;
-			md.appendMarkdown(`**Context** · ${t.modelId}\n\n`);
-			md.appendMarkdown('| | Used | Limit | % |\n|---|---:|---:|---:|\n');
-			md.appendMarkdown(`| Window | ${formatTokens(t.used)} | ${t.limit ? formatTokens(t.limit) : '?'} | ${t.limit ? `\`${bar(t.used / t.limit * 100)}\` ${Math.round(t.used / t.limit * 100)}%` : '?'} |\n\n`);
-			md.appendMarkdown('**Last turn**\n\n');
-			md.appendMarkdown('| Input | Output | Cache read | Cache write | Cost | Time |\n|---:|---:|---:|---:|---:|---:|\n');
-			md.appendMarkdown(`| ${formatTokens(t.input)} | ${formatTokens(t.output)} | ${formatTokens(t.cacheRead)} | ${formatTokens(t.cacheWrite)} | ${t.cost !== undefined ? `$${t.cost.toFixed(4)}` : '—'} | ${t.seconds !== undefined ? `${t.seconds.toFixed(1)}s` : '—'} |\n\n`);
+			const percent = t.limit ? Math.round(t.used / t.limit * 100) : undefined;
+			md.appendMarkdown(`**Context** · ${escapeMd(String(t.modelId ?? ''))}\n`);
+			md.appendCodeblock(`${percent !== undefined ? `${bar(percent)}  ${String(percent).padStart(3)}%` : ''}  ${formatTokens(t.used)} / ${t.limit ? formatTokens(t.limit) : '?'}`,'text');
+			const turn = [`${formatTokens(t.input + t.cacheRead + t.cacheWrite)} in`,`${formatTokens(t.output)} out`];
+			if(t.cacheRead)
+				turn.push(`${formatTokens(t.cacheRead)} cached`);
+			if(t.cost !== undefined)
+				turn.push(`$${t.cost.toFixed(2)}`);
+			if(t.seconds !== undefined)
+				turn.push(`${t.seconds.toFixed(1)}s`);
+			md.appendMarkdown(`Last turn${t.at ? ` (${clock(t.at)})` : ''}: ${turn.join(' · ')}\n\n`);
 		}
-		else
-			md.appendMarkdown('_No Claude CLI turn yet._\n\n');
 
-		md.appendMarkdown('**Plan usage**\n\n');
+		md.appendMarkdown('**Plan**\n');
 		if(planQuota.length > 0)
 		{
-			md.appendMarkdown('| Quota | Used | Resets |\n|---|---|---|\n');
-			for(const q of planQuota)
-				md.appendMarkdown(`| ${q.label} | \`${bar(q.percent)}\` ${q.percent}% | ${q.resets} |\n`);
-			md.appendMarkdown('\n');
+			const width = Math.max(...planQuota.map((q) => q.label.length));
+			md.appendCodeblock(planQuota.map((q) => {
+				const resets = q.resets && q.resets !== '—' ? `  resets ${q.resets.replace(/\s*\([^)]*\)\s*$/,'')}` : '';
+				return `${q.label.padEnd(width)}  ${bar(q.percent)}  ${String(q.percent).padStart(3)}%${resets}`;
+			}).join('\n'),'text');
 		}
 		else
-			md.appendMarkdown(planQuotaBusy ? '_Loading…_\n\n' : `_${planQuotaError || 'Not loaded yet.'}_\n\n`);
-		md.appendMarkdown('[$(refresh) Refresh](command:lmcli.refreshUsage)');
+			md.appendMarkdown(planQuotaBusy ? '_Loading…_\n\n' : `_${escapeMd(planQuotaError || 'Not loaded yet.')}_\n\n`);
+
+		const tips = planDrivers.filter((line) => /^\d+%/.test(line)).slice(0,3);
+		if(tips.length > 0)
+		{
+			if(planSummary)
+				md.appendMarkdown(`${escapeMd(planSummary)}\n\n`);
+			for(const tip of tips)
+			{
+				const [, percent,text] = /^(\d+%)\s+(.*)$/.exec(tip) ?? [];
+				md.appendMarkdown(`- **${percent}** ${escapeMd(text ?? tip)}\n`);
+			}
+			md.appendMarkdown('\n');
+		}
+
+		md.appendMarkdown(`[$(refresh) Refresh](command:lmcli.refreshUsage)${planAt ? ` · updated ${clock(planAt)}` : ''}`);
 		statusItem.tooltip = md;
+		statusItem.show();
 	}
 
 	/** Runs the CLI's local `/usage` command (no model call) and parses the plan quota lines. */
@@ -826,34 +1119,54 @@ async function activate(context) {
 		if(planQuotaBusy)
 			return;
 		planQuotaBusy = true;
-		renderTooltip();
+		renderStatus();
 		try
 		{
 			const {cliPath,cwd} = getConfig();
-			const completed = await execa(cliPath,['-p','--input-format=stream-json','--output-format=stream-json','--verbose','--no-session-persistence'],{
-				cwd,reject: false,timeout: 60000,
-				input: JSON.stringify({type: 'user',message: {role: 'user',content: '/usage'}}) + '\n'
-			});
+			const completed = await execa(cliPath,['-p','/usage','--output-format=json','--no-session-persistence'],{cwd,reject: false,timeout: 60000});
 			let text = '';
-			for(const line of String(completed.stdout).split(/\r?\n/))
+			try
 			{
-				try
-				{
-					const event = JSON.parse(line);
-					if(event.type === 'result' && typeof event.result === 'string')
-						text = event.result;
-				}
-				catch
-				{
-					// not JSON
-				}
+				const parsed = JSON.parse(String(completed.stdout));
+				if(typeof parsed?.result === 'string')
+					text = parsed.result;
+			}
+			catch
+			{
+				// not JSON; fall through to the error message below
+			}
+			// The section after "What's contributing" lists usage drivers, e.g. "73%  Start fresh … · run /clear".
+			/** @type {string[]} */
+			const drivers = [];
+			let summary = '';
+			const section = text.split(/What's contributing to your usage\?/i)[1] ?? '';
+			for(const line of section.split(/\r?\n/))
+			{
+				const trimmed = line.trim();
+				if(!trimmed || /^Approximate/i.test(trimmed))
+					continue;
+				if(/^Last 7d/i.test(trimmed))
+					break;
+				if(/^Last \d+h/i.test(trimmed))
+					summary = trimmed;
+				else
+					drivers.push(trimmed);
 			}
 			/** @type {{label: string, percent: number, resets: string}[]} */
 			const quota = [];
-			for(const match of text.matchAll(/^\s*(Current [^:]+):\s*(\d+)%\s*used(?:\s*[·•]\s*resets\s*(.+))?$/gim))
+			for(const match of text.matchAll(/^\s*(Current [^:]+):\s*(\d+)%\s*used(?:\s*\S{0,3}\s*resets\s*(.+))?$/gim))
 				quota.push({label: match[1].replace(/^Current /,'').replace(/^\w/,(c) => c.toUpperCase()),percent: Number(match[2]),resets: (match[3] ?? '—').trim()});
-			planQuota = quota;
-			planQuotaError = quota.length > 0 ? '' : (text.split(/\r?\n/)[0] || completed.stderr || 'No plan usage returned.');
+			if(quota.length > 0)
+			{
+				planQuota = quota;
+				planDrivers = drivers;
+				planSummary = summary;
+				planAt = Date.now();
+				planQuotaError = '';
+				saveShared();
+			}
+			else
+				planQuotaError = text.split(/\r?\n/)[0] || String(completed.stderr) || 'No plan usage returned.';
 		}
 		catch(error)
 		{
@@ -862,16 +1175,20 @@ async function activate(context) {
 		finally
 		{
 			planQuotaBusy = false;
-			renderTooltip();
+			renderStatus();
 		}
 	}
 
 	statusItem.command = 'lmcli.refreshUsage';
-	statusItem.text = '$(pulse) Claude';
-	renderTooltip();
-	statusItem.show();
 	context.subscriptions.push(vscode.commands.registerCommand('lmcli.refreshUsage',() => refreshPlanUsage()));
-	void refreshPlanUsage();
+	// globalState has no change event; reading it is an in-memory lookup.
+	const syncTimer = setInterval(loadShared,2000);
+	context.subscriptions.push({dispose: () => clearInterval(syncTimer)});
+	loadShared();
+	renderStatus();
+	// Another window may have refreshed moments ago; skip the CLI call while that data is fresh.
+	if(Date.now() - planAt > PLAN_FRESH_MS)
+		void refreshPlanUsage();
 
 	/** @param {vscode.LanguageModelToolResultPart} part */
 	function toolResultContent(part) {
@@ -938,11 +1255,17 @@ async function activate(context) {
 				}
 			}
 
-			const resumeId = lastAssistant >= 0 ? sessionByReply[replyKey(messageText(messages,lastAssistant))] : undefined;
+			// After Compact Conversation VS Code drops the old markers, so the compacted history is replayed into a fresh session.
+			const resumeId = lastAssistant >= 0
+				? findSessionMarker(messages,lastAssistant) ?? sessionByReply[replyKey(messageText(messages,lastAssistant))]
+				: undefined;
 			/** @type {any[]} */
 			const blocks = [];
+			const command = CLI_COMMAND_RE.exec(messageText(messages,messages.length - 1))?.[1];
+			if(command)
+				appendText(blocks,`/${command}`);
 			// No known CLI session for this conversation: replay history as context in a fresh session.
-			if(!resumeId && lastAssistant >= 0)
+			else if(!resumeId && lastAssistant >= 0)
 			{
 				const history = [];
 				for(let i = 0;i <= lastAssistant;i++)
@@ -952,7 +1275,7 @@ async function activate(context) {
 				}
 				appendText(blocks,`Previous conversation:\n\n${history.join('\n\n')}\n\nCurrent request:\n\n`);
 			}
-			for(let i = lastAssistant + 1;i < messages.length;i++)
+			for(let i = lastAssistant + 1;i < messages.length && !command;i++)
 			{
 				if(i > lastAssistant + 1)
 					appendText(blocks,'\n\n');
@@ -973,12 +1296,22 @@ async function activate(context) {
 				'--append-system-prompt',SYSTEM_PROMPT,
 				...sessionArgs
 			];
-			if(model.id !== 'default' && !extraArgs.some((arg) => arg === '--model' || arg.startsWith('--model=')))
-				args.push('--model',model.id);
+			/** @type {any} */
+			const anyOptions = options;
+			const cliModel = cliInfo?.models.find((m) => m?.value === model.id);
+			const wantsLongContext = Number(anyOptions.modelConfiguration?.contextSize) >= LONG_CONTEXT && !!cliModel && supportsLongContext(cliModel);
+			// `default[1m]` is not a model name, so long context uses the model it resolves to.
+			const modelArg = wantsLongContext ? `${model.id === 'default' ? cliModel.resolvedModel ?? model.id : model.id}[1m]` : model.id;
+			if(modelArg !== 'default' && !extraArgs.some((arg) => arg === '--model' || arg.startsWith('--model=')))
+				args.push('--model',modelArg);
+			const effort = anyOptions.modelConfiguration?.reasoningEffort ?? anyOptions.modelOptions?.reasoningEffort;
+			if(typeof effort === 'string' && /^[a-z]+$/.test(effort) && !extraArgs.some((arg) => arg === '--effort' || arg.startsWith('--effort=')))
+				args.push('--effort',effort);
 			args.push(...extraArgs);
 
 			const run = startRun(cliPath,args,cwd,options.tools ?? [],resumeId);
 			run.modelId = model.id;
+			run.windowKey = modelArg;
 			// stdin stays open so a stop can send an interrupt; it is closed once the result arrives.
 			run.child.stdin?.write(input);
 			await pump(run,progress,token);

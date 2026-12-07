@@ -1,13 +1,32 @@
 {
   "name": "lmcli",
-  "displayName": "lmcli",
-  "description": "",
-  "version": "0.0.1",
+  "displayName": "Claude Code CLI Provider for Copilot Chat (unofficial)",
+  "description": "Use your locally installed, signed-in Claude Code CLI as a language model in VS Code chat, with VS Code's own tools, attachments, thinking, effort and usage reporting.",
+  "version": "0.1.1",
+  "publisher": "grownith",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/grownith/lmcli.git"
+  },
+  "bugs": {
+    "url": "https://github.com/grownith/lmcli/issues"
+  },
+  "homepage": "https://github.com/grownith/lmcli#readme",
+  "keywords": [
+    "claude",
+    "claude code",
+    "anthropic",
+    "language model",
+    "chat",
+    "copilot"
+  ],
   "engines": {
     "vscode": "^1.120.0"
   },
   "categories": [
-    "Other"
+    "AI",
+    "Chat"
   ],
   "activationEvents": [
     "onStartupFinished",
@@ -19,6 +38,17 @@
       {
         "command": "lmcli.refreshUsage",
         "title": "lmcli: Refresh Claude Usage"
+      }
+    ],
+    "chatPromptFiles": [
+      {
+        "path": "./prompts/usage.prompt.md"
+      },
+      {
+        "path": "./prompts/context.prompt.md"
+      },
+      {
+        "path": "./prompts/compact.prompt.md"
       }
     ],
     "languageModelChatProviders": [
@@ -48,6 +78,8 @@
   },
   "scripts": {
     "lint": "eslint .",
+    "package": "npm run lint && npx @vscode/vsce package -o lmcli.vsix",
+    "install-local": "npm run package && code --install-extension lmcli.vsix --force",
     "pretest": "npm run lint",
     "test": "vscode-test"
   },
