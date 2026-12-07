@@ -365,12 +365,17 @@ async function activate(context) {
 	const CONTEXT_WINDOW_KEY = 'lmcli.contextWindows';
 	/** @type {Record<string,number>} model id -> context window reported by the CLI */
 	const contextWindows = {...context.globalState.get(CONTEXT_WINDOW_KEY,{})};
+	const DEFAULT_EFFORT_KEY = 'lmcli.defaultEfforts';
+	/** @type {Record<string,string>} model id -> effort the CLI's /model reports; absent when the CLI sends none */
+	const defaultEfforts = {...context.globalState.get(DEFAULT_EFFORT_KEY,{})};
 
 	const statusItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right,100);
 	statusItem.name = 'Claude CLI usage';
 	context.subscriptions.push(statusItem);
 
 	const LONG_CONTEXT = 1000000;
+	/** @type {{label: string, percent: number, resets: string}[]} plan limits from /usage, mirrored here because models are built before the usage state exists */
+	let modelQuota = [];
 
 	/** @param {any} m model entry from the CLI initialize response */
 	function supportsLongContext(m) {
@@ -396,7 +401,8 @@ async function activate(context) {
 				title: 'Thinking Effort',
 				enum: levels,
 				enumItemLabels: levels.map((/** @type {string} */ l) => l === 'xhigh' ? 'Extra High' : l[0].toUpperCase() + l.slice(1)),
-				default: levels.includes('high') ? 'high' : levels[levels.length - 1]
+				// No default when the CLI sets none: VS Code shows "Model default" and no --effort is passed.
+				...(levels.includes(defaultEfforts[m.value]) ? {default: defaultEfforts[m.value]} : {})
 			};
 		}
 		if(supportsLongContext(m))
@@ -418,24 +424,70 @@ async function activate(context) {
 	/** @type {{version: string, models: any[]} | undefined} */
 	let cliInfo;
 
-	function buildModels() {
-		const version = cliInfo?.version ?? '';
-		/** @type {vscode.LanguageModelChatInformation[]} */
-		const models = (cliInfo?.models ?? []).filter((m) => m && typeof m.value === 'string').map((m) => ({
+	/**
+	 * Hover banners from what the CLI reports: a plan limit naming this model (e.g. "Week (Fable)") and the CLI's "more" flag.
+	 * @param {any} m model entry from the CLI initialize response
+	 */
+	function modelNotes(m) {
+		/** @type {Record<string,string>} */
+		const info = {};
+		/** @type {Record<string,string>} */
+		const warning = {};
+		const names = `${m.displayName ?? ''} ${m.resolvedModel ?? ''} ${m.value}`.toLowerCase();
+		for(const q of modelQuota)
+		{
+			const scope = /\(([^)]+)\)/.exec(q.label)?.[1]?.toLowerCase() ?? '';
+			const family = scope.split(/\s+/)[0];
+			if(!family || scope.startsWith('all') || !names.includes(family))
+				continue;
+			const text = `${q.label}: ${q.percent}% of its own plan limit used${q.resets && q.resets !== '—' ? `, resets ${q.resets.replace(/\s*\([^)]*\)\s*$/,'')}` : ''}.`;
+			if(q.percent >= 80)
+				warning.model_limit = text;
+			else
+				info.model_limit = text;
+		}
+		if(m.overflow)
+			info.older_model = 'Listed under "more" in Claude Code\'s `/model`.';
+		return {
+			...(Object.keys(info).length > 0 ? {infoText: info} : {}),
+			...(Object.keys(warning).length > 0 ? {warningText: warning} : {})
+		};
+	}
+
+	/**
+	 * Proposed-API fields (isDefault, isUserSelectable, maxContextWindowTokens, infoText, warningText) are passed as-is for VS Code to read.
+	 * @param {any} m model entry from the CLI initialize response
+	 * @param {string} version
+	 */
+	function modelInfo(m,version) {
+		const window = contextWindows[m.value] ?? 200000;
+		return {
 			id: m.value,
 			name: m.displayName || m.value,
 			family: m.resolvedModel || m.value,
 			version: version || m.resolvedModel || m.value,
 			detail: m.description,
-			tooltip: [m.description,m.resolvedModel,contextWindows[m.value] ? `${formatTokens(contextWindows[m.value])} context` : ''].filter(Boolean).join(' — '),
-			maxInputTokens: contextWindows[m.value] ?? 200000,
+			tooltip: [m.description,m.resolvedModel,`${formatTokens(window)} context`].filter(Boolean).join(' — '),
+			maxInputTokens: window,
 			maxOutputTokens: 32000,
+			maxContextWindowTokens: window,
+			isDefault: m.value === 'default',
+			// The CLI's /model tucks overflow models under "more"; VS Code keeps these in Manage Models until enabled.
+			isUserSelectable: !m.overflow,
+			...modelNotes(m),
 			capabilities: {
 				imageInput: true,
 				toolCalling: true
 			},
 			...configurationSchema(m)
-		}));
+		};
+	}
+
+	function buildModels() {
+		const version = cliInfo?.version ?? '';
+		/** @type {vscode.LanguageModelChatInformation[]} */
+		// No fast-mode twins: `-p` reports fast mode on but the API still serves standard speed.
+		const models = (cliInfo?.models ?? []).filter((m) => m && typeof m.value === 'string').map((m) => modelInfo(m,version));
 
 		// Always offer the CLI default so the provider stays usable if listing fails.
 		if(models.length === 0)
@@ -460,6 +512,14 @@ async function activate(context) {
 	function publishModels() {
 		modelsPromise = Promise.resolve(buildModels());
 		onDidChangeModels.fire(undefined);
+	}
+
+	/** @param {{label: string, percent: number, resets: string}[]} quota */
+	function setModelQuota(quota) {
+		const changed = JSON.stringify(quota) !== JSON.stringify(modelQuota);
+		modelQuota = quota;
+		if(changed && cliInfo)
+			publishModels();
 	}
 
 	/**
@@ -490,12 +550,34 @@ async function activate(context) {
 		return (await queryContext(model))?.limit ?? 0;
 	}
 
+	/**
+	 * Effort the CLI would use for a model, from local `/model` ("Current model: `Opus 5.5` (effort: medium)").
+	 * @param {string} model
+	 */
+	async function queryDefaultEffort(model) {
+		const {cliPath,cwd} = getConfig();
+		const args = ['-p','/model','--output-format=json','--no-session-persistence'];
+		if(model !== 'default')
+			args.push('--model',model);
+		const result = await execa(cliPath,args,{cwd,reject: false,timeout: 60000});
+		try
+		{
+			return /^Current model:.*\(effort:\s*([a-z]+)\)/im.exec(String(JSON.parse(String(result.stdout)).result ?? ''))?.[1];
+		}
+		catch
+		{
+			return undefined;
+		}
+	}
+
 	const PROBED_VERSION_KEY = 'lmcli.contextProbeVersion';
+	// Bump when the probe collects something new, so existing installs re-probe.
+	const PROBE_FORMAT = 2;
 	let probing = false;
 
-	/** Queries every model's context window once per CLI version, then republishes the models. */
+	/** Queries every model's context window and default effort once per CLI version, then republishes the models. */
 	async function probeContextWindows() {
-		const version = cliInfo?.version;
+		const version = cliInfo?.version ? `${cliInfo.version}#${PROBE_FORMAT}` : undefined;
 		if(probing || !version || context.globalState.get(PROBED_VERSION_KEY) === version)
 			return;
 		probing = true;
@@ -505,13 +587,19 @@ async function activate(context) {
 			async function worker() {
 				for(let model = queue.shift();model !== undefined;model = queue.shift())
 				{
-					const size = await queryContextWindow(model);
+					const [size,effort] = await Promise.all([queryContextWindow(model),queryDefaultEffort(model)]);
 					if(size > 0)
 						contextWindows[model] = size;
+					if(effort)
+						defaultEfforts[model] = effort;
+					else
+						delete defaultEfforts[model];
 				}
 			}
 			await Promise.all([worker(),worker(),worker()]);
 			await context.globalState.update(CONTEXT_WINDOW_KEY,contextWindows);
+			await context.globalState.update(DEFAULT_EFFORT_KEY,defaultEfforts);
+			outputChannel.appendLine(`Default efforts: ${Object.entries(defaultEfforts).map(([k,v]) => `${k}=${v}`).join(', ') || 'none set by the CLI'}`);
 			await context.globalState.update(PROBED_VERSION_KEY,version);
 			outputChannel.appendLine(`Context windows: ${Object.entries(contextWindows).map(([k,v]) => `${k}=${formatTokens(v)}`).join(', ')}`);
 			publishModels();
@@ -1034,6 +1122,7 @@ async function activate(context) {
 			planSummary = typeof s.planSummary === 'string' ? s.planSummary : '';
 			planAt = s.planAt ?? 0;
 			planQuotaError = '';
+			setModelQuota(planQuota);
 		}
 		renderStatus();
 	}
@@ -1056,11 +1145,12 @@ async function activate(context) {
 
 	function renderStatus() {
 		const parts = [];
-		if(lastTurn?.used)
-			parts.push(lastTurn.limit ? `${formatTokens(lastTurn.used)}/${formatTokens(lastTurn.limit)}` : formatTokens(lastTurn.used));
+		const session = planQuota.find((q) => /session/i.test(q.label));
+		if(session)
+			parts.push(`Session ${session.percent}%`);
 		const week = planQuota.find((q) => /week/i.test(q.label));
 		if(week)
-			parts.push(`${week.percent}%`);
+			parts.push(`Week ${week.percent}%`);
 		statusItem.text = `$(pulse) ${parts.length > 0 ? parts.join(' · ') : 'Claude'}`;
 
 		const md = new vscode.MarkdownString('',true);
@@ -1164,6 +1254,7 @@ async function activate(context) {
 				planAt = Date.now();
 				planQuotaError = '';
 				saveShared();
+				setModelQuota(quota);
 			}
 			else
 				planQuotaError = text.split(/\r?\n/)[0] || String(completed.stderr) || 'No plan usage returned.';
@@ -1283,6 +1374,16 @@ async function activate(context) {
 			}
 			const input = JSON.stringify({type: 'user',message: {role: 'user',content: blocks}}) + '\n';
 
+			// Stop during a tool call leaves that run waiting with no token to cancel; end it before resuming its session.
+			const abandoned = [...runs.values()].filter((old) => resumeId && old.sessionId === resumeId && !old.done);
+			for(const old of abandoned)
+			{
+				outputChannel.appendLine(`Run ${old.id} was abandoned mid tool call; stopping it before resuming its session`);
+				stopRun(old);
+			}
+			// stopRun kills the tree after 5s, so this wait is bounded.
+			await Promise.all(abandoned.map((old) => Promise.resolve(old.child).catch(() => {})));
+
 			const sessionArgs = resumeId ? ['--resume',resumeId] : ['--session-id',crypto.randomUUID()];
 			// The CLI acts purely as the model: no built-in tools, only VS Code's tools via MCP.
 			const args = [
@@ -1298,10 +1399,11 @@ async function activate(context) {
 			];
 			/** @type {any} */
 			const anyOptions = options;
-			const cliModel = cliInfo?.models.find((m) => m?.value === model.id);
+			const baseId = model.id;
+			const cliModel = cliInfo?.models.find((m) => m?.value === baseId);
 			const wantsLongContext = Number(anyOptions.modelConfiguration?.contextSize) >= LONG_CONTEXT && !!cliModel && supportsLongContext(cliModel);
 			// `default[1m]` is not a model name, so long context uses the model it resolves to.
-			const modelArg = wantsLongContext ? `${model.id === 'default' ? cliModel.resolvedModel ?? model.id : model.id}[1m]` : model.id;
+			const modelArg = wantsLongContext ? `${baseId === 'default' ? cliModel.resolvedModel ?? baseId : baseId}[1m]` : baseId;
 			if(modelArg !== 'default' && !extraArgs.some((arg) => arg === '--model' || arg.startsWith('--model=')))
 				args.push('--model',modelArg);
 			const effort = anyOptions.modelConfiguration?.reasoningEffort ?? anyOptions.modelOptions?.reasoningEffort;

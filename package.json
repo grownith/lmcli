@@ -2,7 +2,7 @@
   "name": "lmcli",
   "displayName": "Claude Code CLI Provider for Copilot Chat (unofficial)",
   "description": "Use your locally installed, signed-in Claude Code CLI as a language model in VS Code chat, with VS Code's own tools, attachments, thinking, effort and usage reporting.",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "publisher": "grownith",
   "license": "MIT",
   "repository": {
