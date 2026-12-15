@@ -8,6 +8,7 @@ const http = require('http');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const {BehaviorSubject,combineLatest,map} = require('rxjs');
 
 const outputChannel = vscode.window.createOutputChannel('lmcli Claude CLI');
 const SESSION_MAP_KEY = 'lmcli.sessionByReply';
@@ -856,6 +857,11 @@ async function activate(context) {
 				outputChannel.appendLine(line);
 				return;
 			}
+			if(event.type === 'rate_limit_event' && event.rate_limit_info)
+			{
+				rateLimit$.next({info: event.rate_limit_info,at: Date.parse(event.written_at) || Date.now()});
+				saveShared();
+			}
 			push(run,{kind: 'event',event});
 		});
 		Promise.resolve(child).then((/** @type {any} */ completed) => {
@@ -1083,14 +1089,55 @@ async function activate(context) {
 
 	/** @type {any} */
 	let lastTurn;
-	/** @type {{label: string, percent: number, resets: string}[]} */
-	let planQuota = [];
 	let planQuotaError = '';
-	/** @type {string[]} */
-	let planDrivers = [];
-	let planSummary = '';
-	let planAt = 0;
 	let planQuotaBusy = false;
+
+	/** @typedef {{label: string, percent: number, resets: string}} PlanWindow */
+	/** @typedef {{quota: PlanWindow[], drivers: string[], summary: string, at: number}} PlanReport */
+
+	/** @type {BehaviorSubject<PlanReport | undefined>} latest `/usage` reading */
+	const usageReport$ = new BehaviorSubject(/** @type {PlanReport | undefined} */ (undefined));
+	/** @type {BehaviorSubject<{info: any, at: number} | undefined>} latest stream-json `rate_limit_event` */
+	const rateLimit$ = new BehaviorSubject(/** @type {{info: any, at: number} | undefined} */ (undefined));
+
+	const RATE_WINDOWS = [
+		{key: 'five_hour',label: 'Session',match: /^session$/i},
+		{key: 'seven_day',label: 'Week (all models)',match: /^week(?:\s*\(all\b[^)]*\))?$/i}
+	];
+
+	/** @param {number} seconds */
+	function resetText(seconds) {
+		return new Date(seconds * 1000).toLocaleString([],{month: 'short',day: 'numeric',hour: 'numeric',minute: '2-digit'});
+	}
+
+	/**
+	 * The newer reading wins per window; per-model windows and drivers exist only in `/usage`.
+	 * @param {PlanReport | undefined} report
+	 * @param {{info: any, at: number} | undefined} limit
+	 * @returns {PlanReport}
+	 */
+	function combinePlan(report,limit) {
+		const quota = (report?.quota ?? []).map((q) => ({...q}));
+		const windows = limit?.info?.unifiedWindows ?? {};
+		for(const {key,label,match} of RATE_WINDOWS)
+		{
+			const w = windows[key];
+			if(!limit || typeof w?.utilization !== 'number')
+				continue;
+			const existing = quota.find((q) => match.test(q.label));
+			if(existing && (report?.at ?? 0) > limit.at)
+				continue;
+			const reading = {label: existing?.label ?? label,percent: Math.round(w.utilization * 100),resets: w.resetsAt ? resetText(w.resetsAt) : (existing?.resets ?? '—')};
+			if(existing)
+				Object.assign(existing,reading);
+			else
+				quota.push(reading);
+		}
+		return {quota,drivers: report?.drivers ?? [],summary: report?.summary ?? '',at: Math.max(report?.at ?? 0,limit?.at ?? 0)};
+	}
+
+	/** @type {PlanReport} */
+	let plan = combinePlan(undefined,undefined);
 
 	// VS Code pushes globalState changes to every window's extension host, so this is shared live across windows.
 	const USAGE_STATE_KEY = 'lmcli.usageState';
@@ -1098,7 +1145,7 @@ async function activate(context) {
 	let lastSharedJson = '';
 
 	function saveShared() {
-		const shared = {lastTurn,planQuota,planDrivers,planSummary,planAt};
+		const shared = {lastTurn,usageReport: usageReport$.value,rateLimit: rateLimit$.value};
 		lastSharedJson = JSON.stringify(shared);
 		void context.globalState.update(USAGE_STATE_KEY,shared);
 	}
@@ -1115,15 +1162,15 @@ async function activate(context) {
 		const s = shared;
 		if(s.lastTurn && (!lastTurn || (s.lastTurn.at ?? 0) >= (lastTurn.at ?? 0)))
 			lastTurn = s.lastTurn;
-		if(Array.isArray(s.planQuota) && (s.planAt ?? 0) >= planAt)
+		// Older versions stored the /usage reading as flat plan* fields.
+		const report = s.usageReport ?? (Array.isArray(s.planQuota) ? {quota: s.planQuota,drivers: s.planDrivers ?? [],summary: s.planSummary ?? '',at: s.planAt ?? 0} : undefined);
+		if(Array.isArray(report?.quota) && (report.at ?? 0) > (usageReport$.value?.at ?? 0))
 		{
-			planQuota = s.planQuota;
-			planDrivers = Array.isArray(s.planDrivers) ? s.planDrivers : [];
-			planSummary = typeof s.planSummary === 'string' ? s.planSummary : '';
-			planAt = s.planAt ?? 0;
 			planQuotaError = '';
-			setModelQuota(planQuota);
+			usageReport$.next(report);
 		}
+		if(s.rateLimit?.info && (s.rateLimit.at ?? 0) > (rateLimit$.value?.at ?? 0))
+			rateLimit$.next(s.rateLimit);
 		renderStatus();
 	}
 
@@ -1145,13 +1192,14 @@ async function activate(context) {
 
 	function renderStatus() {
 		const parts = [];
-		const session = planQuota.find((q) => /session/i.test(q.label));
+		const session = plan.quota.find((q) => /session/i.test(q.label));
 		if(session)
 			parts.push(`Session ${session.percent}%`);
-		const week = planQuota.find((q) => /week/i.test(q.label));
+		const week = plan.quota.find((q) => /week/i.test(q.label));
 		if(week)
 			parts.push(`Week ${week.percent}%`);
-		statusItem.text = `$(pulse) ${parts.length > 0 ? parts.join(' · ') : 'Claude'}`;
+		const stale = plan.quota.length > 0 && !!planQuotaError;
+		statusItem.text = `${stale ? '$(warning)' : '$(pulse)'} ${parts.length > 0 ? parts.join(' · ') : 'Claude'}`;
 
 		const md = new vscode.MarkdownString('',true);
 		md.isTrusted = {enabledCommands: ['lmcli.refreshUsage']};
@@ -1175,22 +1223,24 @@ async function activate(context) {
 		}
 
 		md.appendMarkdown('**Plan**\n');
-		if(planQuota.length > 0)
+		if(plan.quota.length > 0)
 		{
-			const width = Math.max(...planQuota.map((q) => q.label.length));
-			md.appendCodeblock(planQuota.map((q) => {
+			const width = Math.max(...plan.quota.map((q) => q.label.length));
+			md.appendCodeblock(plan.quota.map((q) => {
 				const resets = q.resets && q.resets !== '—' ? `  resets ${q.resets.replace(/\s*\([^)]*\)\s*$/,'')}` : '';
 				return `${q.label.padEnd(width)}  ${bar(q.percent)}  ${String(q.percent).padStart(3)}%${resets}`;
 			}).join('\n'),'text');
+			if(stale)
+				md.appendMarkdown(`$(warning) _Stale, last refresh failed: ${escapeMd(planQuotaError)}_\n\n`);
 		}
 		else
 			md.appendMarkdown(planQuotaBusy ? '_Loading…_\n\n' : `_${escapeMd(planQuotaError || 'Not loaded yet.')}_\n\n`);
 
-		const tips = planDrivers.filter((line) => /^\d+%/.test(line)).slice(0,3);
+		const tips = plan.drivers.filter((line) => /^\d+%/.test(line)).slice(0,3);
 		if(tips.length > 0)
 		{
-			if(planSummary)
-				md.appendMarkdown(`${escapeMd(planSummary)}\n\n`);
+			if(plan.summary)
+				md.appendMarkdown(`${escapeMd(plan.summary)}\n\n`);
 			for(const tip of tips)
 			{
 				const [, percent,text] = /^(\d+%)\s+(.*)$/.exec(tip) ?? [];
@@ -1199,7 +1249,7 @@ async function activate(context) {
 			md.appendMarkdown('\n');
 		}
 
-		md.appendMarkdown(`[$(refresh) Refresh](command:lmcli.refreshUsage)${planAt ? ` · updated ${clock(planAt)}` : ''}`);
+		md.appendMarkdown(`[$(refresh) Refresh](command:lmcli.refreshUsage)${plan.at ? ` · updated ${clock(plan.at)}` : ''}`);
 		statusItem.tooltip = md;
 		statusItem.show();
 	}
@@ -1242,19 +1292,16 @@ async function activate(context) {
 				else
 					drivers.push(trimmed);
 			}
-			/** @type {{label: string, percent: number, resets: string}[]} */
+			/** @type {PlanWindow[]} */
 			const quota = [];
-			for(const match of text.matchAll(/^\s*(Current [^:]+):\s*(\d+)%\s*used(?:\s*\S{0,3}\s*resets\s*(.+))?$/gim))
+			// e.g. "Current session: 4% used · 13m of 5h · resets Dec 15, 4pm (Asia/Bangkok)"
+			for(const match of text.matchAll(/^\s*(Current [^:]+):\s*(\d+)%\s*used(?:.*?\bresets\s+(.+))?$/gim))
 				quota.push({label: match[1].replace(/^Current /,'').replace(/^\w/,(c) => c.toUpperCase()),percent: Number(match[2]),resets: (match[3] ?? '—').trim()});
 			if(quota.length > 0)
 			{
-				planQuota = quota;
-				planDrivers = drivers;
-				planSummary = summary;
-				planAt = Date.now();
 				planQuotaError = '';
+				usageReport$.next({quota,drivers,summary,at: Date.now()});
 				saveShared();
-				setModelQuota(quota);
 			}
 			else
 				planQuotaError = text.split(/\r?\n/)[0] || String(completed.stderr) || 'No plan usage returned.';
@@ -1270,6 +1317,14 @@ async function activate(context) {
 		}
 	}
 
+	// Both sources hold a latest snapshot and either may update first, so combineLatest re-merges on every emission.
+	const planSubscription = combineLatest([usageReport$,rateLimit$]).pipe(map(([report,limit]) => combinePlan(report,limit))).subscribe((combined) => {
+		plan = combined;
+		setModelQuota(plan.quota);
+		renderStatus();
+	});
+	context.subscriptions.push({dispose: () => planSubscription.unsubscribe()});
+
 	statusItem.command = 'lmcli.refreshUsage';
 	context.subscriptions.push(vscode.commands.registerCommand('lmcli.refreshUsage',() => refreshPlanUsage()));
 	// globalState has no change event; reading it is an in-memory lookup.
@@ -1278,7 +1333,7 @@ async function activate(context) {
 	loadShared();
 	renderStatus();
 	// Another window may have refreshed moments ago; skip the CLI call while that data is fresh.
-	if(Date.now() - planAt > PLAN_FRESH_MS)
+	if(Date.now() - (usageReport$.value?.at ?? 0) > PLAN_FRESH_MS)
 		void refreshPlanUsage();
 
 	/** @param {vscode.LanguageModelToolResultPart} part */
