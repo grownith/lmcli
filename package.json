@@ -2,7 +2,7 @@
   "name": "lmcli",
   "displayName": "Claude Code CLI Provider for Copilot Chat (unofficial)",
   "description": "Use your locally installed, signed-in Claude Code CLI as a language model in VS Code chat, with VS Code's own tools, attachments, thinking, effort and usage reporting.",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "publisher": "grownith",
   "license": "MIT",
   "repository": {
@@ -38,9 +38,16 @@
       {
         "command": "lmcli.refreshUsage",
         "title": "lmcli: Refresh Claude Usage"
+      },
+      {
+        "command": "lmcli.login",
+        "title": "lmcli: Log In or Switch Claude Account"
       }
     ],
     "chatPromptFiles": [
+      {
+        "path": "./prompts/login.prompt.md"
+      },
       {
         "path": "./prompts/usage.prompt.md"
       },
@@ -56,6 +63,7 @@
         "vendor": "lmcli",
         "displayName": "Claude CLI",
         "description": "Use the local Claude CLI as a language model chat provider.",
+        "managementCommand": "lmcli.login",
         "default": true
       }
     ],
@@ -85,13 +93,15 @@
   },
   "devDependencies": {
     "@types/mocha": "^10.0.10",
-    "@types/node": "22.x",
+    "@types/node": "^26.6.12",
     "@types/vscode": "^1.120.0",
-    "@vscode/test-electron": "^2.5.2",
-    "eslint": "^9.39.3"
+    "@vscode/test-cli": "^0.0.16",
+    "@vscode/test-electron": "^3.1.0",
+    "eslint": "^10.17.0",
+    "globals": "^17.15.0"
   },
   "dependencies": {
-    "execa": "^9.6.1",
+    "execa": "^10.2.1",
     "rxjs": "^7.8.2"
   }
 }

@@ -13,7 +13,7 @@ Use your locally installed [Claude Code CLI](https://docs.anthropic.com/en/docs/
 - **Thinking effort**: pick Low / Medium / High / Extra High / Max per model in the model picker.
 - **Session resume**: each conversation continues the same CLI session; after *Compact Conversation* the compacted history starts a fresh session.
 - **Usage**: the chat's Session Info shows context usage; the status bar item shows context, last-turn tokens and cost, and plan quota from `/usage` on hover.
-- **CLI commands** in the `/` menu: `/usage`, `/context`, `/compact`.
+- **CLI commands** in the `/` menu: `/usage`, `/context`, `/compact`, and `/login` to log in or switch account in your browser.
 - **Stop** interrupts the CLI cleanly, and kills the process tree if it does not exit.
 
 ## Requirements

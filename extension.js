@@ -40,7 +40,8 @@ const SYSTEM_PROMPT = 'You are running as the model behind VS Code chat. You hav
  *   killTimer: NodeJS.Timeout | undefined,
  *   active: boolean,
  *   stopping: boolean,
- *   done: boolean
+ *   done: boolean,
+ *   ephemeral: boolean
  * }} CliRun
  */
 
@@ -61,7 +62,7 @@ function splitArgs(rawArgs) {
 }
 
 // Not in the published @types/vscode; present at runtime and rendered by Copilot Chat as a collapsible block.
-/** @type {(new (value: string, id?: string) => any) | undefined} */
+/** @type {(new (value: string, id?: string, metadata?: {[key: string]: any}) => any) | undefined} */
 const ThinkingPart = /** @type {any} */ (vscode).LanguageModelThinkingPart;
 
 // Copilot echoes data parts with this mime type back in later assistant messages, encoded as `<modelId>\<marker>`.
@@ -262,6 +263,23 @@ function parseContextText(text) {
 	return limit > 0 ? {used: parseTokenCount(match[1]),limit} : undefined;
 }
 
+/**
+ * Maps a failed CLI result to a LanguageModelError code VS Code understands.
+ * @param {any} result the stream-json `result` event, if any
+ * @param {string} detail
+ */
+function cliError(result,detail) {
+	const message = `Claude CLI failed: ${detail}`;
+	const status = Number(result?.api_error_status) || 0;
+	if(status === 401 || status === 403 || /\b(not (logged|signed) in|log ?in again|authenticat|unauthori[sz]ed|invalid api key|oauth token)/i.test(detail))
+		return vscode.LanguageModelError.NoPermissions(message);
+	if(status === 429 || /\b(rate.?limit|usage limit|limit reached)/i.test(detail))
+		return vscode.LanguageModelError.Blocked(message);
+	if(status === 404 || /\b(not_found_error|model\b.*\bnot (found|available))/i.test(detail))
+		return vscode.LanguageModelError.NotFound(message);
+	return new vscode.LanguageModelError(message);
+}
+
 function getConfig() {
 	const config = vscode.workspace.getConfiguration('lmcli');
 	return {
@@ -299,7 +317,7 @@ async function activate(context) {
 
 	/**
 	 * Asks the CLI for its model list via the stream-json `initialize` control request.
-	 * @returns {Promise<{version: string, models: any[]}>}
+	 * @returns {Promise<{version: string, models: any[], account: any}>}
 	 */
 	function queryCliModels() {
 		const {cliPath,cwd} = getConfig();
@@ -324,7 +342,8 @@ async function activate(context) {
 				else
 					resolve({
 						version: String(info?.claude_code_version ?? ''),
-						models: Array.isArray(info?.models) ? info.models : []
+						models: Array.isArray(info?.models) ? info.models : [],
+						account: info?.account && typeof info.account === 'object' ? info.account : undefined
 					});
 			}
 
@@ -377,6 +396,11 @@ async function activate(context) {
 	const LONG_CONTEXT = 1000000;
 	/** @type {{label: string, percent: number, resets: string}[]} plan limits from /usage, mirrored here because models are built before the usage state exists */
 	let modelQuota = [];
+	/** @type {{resetsAt: number} | undefined} set while the CLI's latest rate_limit_event reports `rejected` */
+	let rateLimitBlock;
+	let rateLimitWarning = false;
+	/** @type {NodeJS.Timeout | undefined} */
+	let rateLimitTimer;
 
 	/** @param {any} m model entry from the CLI initialize response */
 	function supportsLongContext(m) {
@@ -422,11 +446,11 @@ async function activate(context) {
 		return Object.keys(properties).length > 0 ? {configurationSchema: {properties}} : {};
 	}
 
-	/** @type {{version: string, models: any[]} | undefined} */
+	/** @type {{version: string, models: any[], account: any} | undefined} */
 	let cliInfo;
 
 	/**
-	 * Hover banners from what the CLI reports: a plan limit naming this model (e.g. "Week (Fable)") and the CLI's "more" flag.
+	 * Hover banners and picker icon from what the CLI reports: plan limits, rate limiting and the CLI's "more" flag.
 	 * @param {any} m model entry from the CLI initialize response
 	 */
 	function modelNotes(m) {
@@ -435,11 +459,17 @@ async function activate(context) {
 		/** @type {Record<string,string>} */
 		const warning = {};
 		const names = `${m.displayName ?? ''} ${m.resolvedModel ?? ''} ${m.value}`.toLowerCase();
+		let planHigh = false;
 		for(const q of modelQuota)
 		{
 			const scope = /\(([^)]+)\)/.exec(q.label)?.[1]?.toLowerCase() ?? '';
 			const family = scope.split(/\s+/)[0];
-			if(!family || scope.startsWith('all') || !names.includes(family))
+			if(!family || scope.startsWith('all'))
+			{
+				planHigh ||= q.percent >= 80;
+				continue;
+			}
+			if(!names.includes(family))
 				continue;
 			const text = `${q.label}: ${q.percent}% of its own plan limit used${q.resets && q.resets !== '—' ? `, resets ${q.resets.replace(/\s*\([^)]*\)\s*$/,'')}` : ''}.`;
 			if(q.percent >= 80)
@@ -447,21 +477,29 @@ async function activate(context) {
 			else
 				info.model_limit = text;
 		}
+		if(rateLimitBlock)
+			warning.rate_limit = `Claude plan rate limit reached; resets ${resetText(rateLimitBlock.resetsAt)}.`;
 		if(m.overflow)
 			info.older_model = 'Listed under "more" in Claude Code\'s `/model`.';
+		const icon = rateLimitBlock ? 'circle-slash' : (warning.model_limit || planHigh || rateLimitWarning) ? 'warning' : undefined;
 		return {
 			...(Object.keys(info).length > 0 ? {infoText: info} : {}),
-			...(Object.keys(warning).length > 0 ? {warningText: warning} : {})
+			...(Object.keys(warning).length > 0 ? {warningText: warning} : {}),
+			...(icon ? {statusIcon: new vscode.ThemeIcon(icon)} : {})
 		};
 	}
 
 	/**
-	 * Proposed-API fields (isDefault, isUserSelectable, maxContextWindowTokens, infoText, warningText) are passed as-is for VS Code to read.
+	 * Proposed-API fields (isDefault, isUserSelectable, maxContextWindowTokens, infoText, warningText, statusIcon, isBYOK)
+	 * are passed as-is for VS Code to read. editTools and requiresAuthorization are left out: without the `chatProvider`
+	 * proposal VS Code throws on editTools (failing the whole model list) and ignores requiresAuthorization.
 	 * @param {any} m model entry from the CLI initialize response
 	 * @param {string} version
 	 */
 	function modelInfo(m,version) {
 		const window = contextWindows[m.value] ?? 200000;
+		const account = cliInfo?.account;
+		const accountLabel = String(account?.email || account?.organization || '');
 		return {
 			id: m.value,
 			name: m.displayName || m.value,
@@ -475,6 +513,7 @@ async function activate(context) {
 			isDefault: m.value === 'default',
 			// The CLI's /model tucks overflow models under "more"; VS Code keeps these in Manage Models until enabled.
 			isUserSelectable: !m.overflow,
+			isBYOK: true,
 			...modelNotes(m),
 			capabilities: {
 				imageInput: true,
@@ -515,10 +554,26 @@ async function activate(context) {
 		onDidChangeModels.fire(undefined);
 	}
 
-	/** @param {{label: string, percent: number, resets: string}[]} quota */
-	function setModelQuota(quota) {
-		const changed = JSON.stringify(quota) !== JSON.stringify(modelQuota);
+	/**
+	 * @param {{label: string, percent: number, resets: string}[]} quota
+	 * @param {any} limitInfo latest stream-json `rate_limit_info`
+	 */
+	function setModelQuota(quota,limitInfo) {
+		const resetsAt = Number(limitInfo?.resetsAt) || 0;
+		const block = limitInfo?.status === 'rejected' && resetsAt * 1000 > Date.now() ? {resetsAt} : undefined;
+		const warn = limitInfo?.status === 'allowed_warning';
+		const changed = JSON.stringify(quota) !== JSON.stringify(modelQuota) || JSON.stringify(block) !== JSON.stringify(rateLimitBlock) || warn !== rateLimitWarning;
 		modelQuota = quota;
+		rateLimitBlock = block;
+		rateLimitWarning = warn;
+		clearTimeout(rateLimitTimer);
+		// No event arrives when the limit lifts, so clear the block at its reset time.
+		if(block)
+			rateLimitTimer = setTimeout(() => {
+				rateLimitBlock = undefined;
+				if(cliInfo)
+					publishModels();
+			},block.resetsAt * 1000 - Date.now());
 		if(changed && cliInfo)
 			publishModels();
 	}
@@ -837,7 +892,7 @@ async function activate(context) {
 		/** @type {CliRun} */
 		const run = {
 			id,child,tools,queue: [],waiter: undefined,pending: new Map(),resumeId,sessionId: resumeId,result: undefined,modelId: '',windowKey: '',lastUsage: undefined,
-			stderr: '',configPath,idleTimer: undefined,killTimer: undefined,active: false,stopping: false,done: false
+			stderr: '',configPath,idleTimer: undefined,killTimer: undefined,active: false,stopping: false,done: false,ephemeral: false
 		};
 		runs.set(id,run);
 
@@ -932,7 +987,7 @@ async function activate(context) {
 					const part = usagePart(run.lastUsage);
 					if(part)
 						progress.report(part);
-					if(run.sessionId)
+					if(run.sessionId && !run.ephemeral)
 						progress.report(statefulMarkerPart(run.modelId,run.sessionId));
 					run.idleTimer = setTimeout(() => {
 						outputChannel.appendLine(`No tool result from VS Code after ${TOOL_WAIT_MS / 60000} minutes; stopping run ${run.id}`);
@@ -959,6 +1014,8 @@ async function activate(context) {
 						report(delta.text);
 					else if(event.event?.type === 'content_block_delta' && delta?.type === 'thinking_delta' && delta.thinking && ThinkingPart)
 						progress.report(new ThinkingPart(delta.thinking,`${run.id}:${event.event.index ?? 0}`));
+					else if(event.event?.type === 'content_block_delta' && delta?.type === 'signature_delta' && delta.signature && ThinkingPart)
+						progress.report(new ThinkingPart('',`${run.id}:${event.event.index ?? 0}`,{signature: delta.signature}));
 					else if(event.event?.type === 'content_block_start' && event.event.content_block?.type === 'text' && reply && !reply.endsWith('\n'))
 						report('\n\n');
 				}
@@ -990,7 +1047,10 @@ async function activate(context) {
 						delete sessionByReply[key];
 				void context.workspaceState.update(SESSION_MAP_KEY,sessionByReply);
 			}
-			throw new Error(`Claude CLI failed: ${detail}`);
+			const error = cliError(result,detail);
+			if(error.code === vscode.LanguageModelError.NoPermissions.name)
+				void offerLogin();
+			throw error;
 		}
 
 		if(!reply && result.result)
@@ -1001,7 +1061,7 @@ async function activate(context) {
 		// Local commands (/context, /compact, ...) make no API call, so take the count from /context instead.
 		if(!part)
 		{
-			const counted = parseContextText(String(result.result ?? '')) ?? (run.sessionId && !token.isCancellationRequested ? await queryContext(run.windowKey,run.sessionId) : undefined);
+			const counted = parseContextText(String(result.result ?? '')) ?? (run.sessionId && !run.ephemeral && !token.isCancellationRequested ? await queryContext(run.windowKey,run.sessionId) : undefined);
 			if(counted)
 			{
 				recordContext(run,counted);
@@ -1010,6 +1070,8 @@ async function activate(context) {
 		}
 		if(part)
 			progress.report(part);
+		if(run.ephemeral)
+			return;
 		if(run.sessionId)
 			progress.report(statefulMarkerPart(run.modelId,run.sessionId));
 
@@ -1144,8 +1206,156 @@ async function activate(context) {
 	const PLAN_FRESH_MS = 5 * 60 * 1000;
 	let lastSharedJson = '';
 
+	/** @typedef {{loggedIn: boolean, email: string, org: string, plan: string, method: string, at: number}} AuthStatus */
+	/** @type {AuthStatus | undefined} latest `claude auth status` reading */
+	let auth;
+
+	/**
+	 * Stores a reading; a different account drops the old account's usage and reloads the models.
+	 * @param {AuthStatus} next
+	 * @returns {boolean} whether the account changed
+	 */
+	function applyAuth(next) {
+		/** @param {AuthStatus} a */
+		const key = (a) => a.loggedIn ? `${a.method}|${a.email}|${a.org}` : '';
+		const changed = !!auth && key(auth) !== key(next);
+		auth = next;
+		if(changed)
+		{
+			planQuotaError = '';
+			usageReport$.next(undefined);
+			rateLimit$.next(undefined);
+			refreshModels();
+		}
+		return changed;
+	}
+
+	/** @returns {Promise<boolean>} whether the account changed */
+	async function refreshAuth() {
+		const {cliPath,cwd} = getConfig();
+		const completed = await execa(cliPath,['auth','status','--json'],{cwd,reject: false,timeout: 60000});
+		/** @type {any} */
+		let status;
+		try
+		{
+			status = JSON.parse(String(completed.stdout));
+		}
+		catch
+		{
+			// not JSON; reported below
+		}
+		if(typeof status?.loggedIn !== 'boolean')
+		{
+			outputChannel.appendLine(`Could not read Claude auth status: ${String(completed.stderr || completed.shortMessage || 'unexpected output')}`);
+			return false;
+		}
+		const changed = applyAuth({
+			loggedIn: status.loggedIn,
+			email: String(status.email ?? ''),
+			org: String(status.orgName ?? ''),
+			plan: String(status.subscriptionType ?? ''),
+			method: String(status.authMethod ?? ''),
+			at: Date.now()
+		});
+		saveShared();
+		renderStatus();
+		return changed;
+	}
+
+	function accountText() {
+		if(!auth)
+			return '';
+		if(!auth.loggedIn)
+			return 'Not signed in';
+		const planName = auth.plan && auth.plan[0].toUpperCase() + auth.plan.slice(1);
+		return [auth.email || auth.method,auth.org,planName].filter(Boolean).join(' · ');
+	}
+
+	const LOGIN_TIMEOUT_MS = 10 * 60 * 1000;
+	/** @type {Promise<string> | undefined} */
+	let loginPromise;
+	/** @type {(() => void) | undefined} */
+	let cancelLogin;
+	context.subscriptions.push({dispose: () => cancelLogin?.()});
+
+	/** Runs `claude auth login`, which signs in through the browser; callers during a login share it. */
+	function login() {
+		loginPromise ??= runLogin().finally(() => {
+			loginPromise = undefined;
+			cancelLogin = undefined;
+		});
+		return loginPromise;
+	}
+
+	/** @returns {Promise<string>} outcome to show the user */
+	async function runLogin() {
+		const {cliPath,cwd} = getConfig();
+		let stopped = '';
+		const completed = await vscode.window.withProgress({
+			location: vscode.ProgressLocation.Notification,
+			title: 'Claude login',
+			cancellable: true
+		},async (progress,token) => {
+			progress.report({message: 'finish signing in in your browser.'});
+			/** @type {any} */
+			const child = execa(cliPath,['auth','login'],{cwd,reject: false});
+			/** @param {string} reason */
+			function stop(reason) {
+				stopped ||= reason;
+				killTree(child);
+			}
+			cancelLogin = () => stop('Claude login cancelled.');
+			const cancel = token.onCancellationRequested(cancelLogin);
+			const timer = setTimeout(() => stop('Claude login timed out.'),LOGIN_TIMEOUT_MS);
+			readline.createInterface({input: child.stdout}).on('line',(line) => {
+				const url = /https:\/\/[^\s)]+/.exec(line)?.[0];
+				if(url)
+					progress.report({message: `finish signing in in your browser. [Open the login page](${url}) if it did not open.`});
+			});
+			try
+			{
+				return await child;
+			}
+			finally
+			{
+				clearTimeout(timer);
+				cancel.dispose();
+			}
+		});
+
+		const changed = await refreshAuth();
+		if(stopped)
+			return stopped;
+		if(completed.failed || !auth?.loggedIn)
+		{
+			outputChannel.appendLine(`Claude login failed: ${String(completed.stderr || completed.shortMessage || 'still signed out')}`);
+			return 'Claude login failed; see the "lmcli Claude CLI" output for details.';
+		}
+		if(!changed)
+			refreshModels();
+		void refreshPlanUsage();
+		return `Signed in to Claude: ${accountText()}`;
+	}
+
+	let loginOffered = false;
+
+	async function offerLogin() {
+		if(loginOffered || loginPromise)
+			return;
+		loginOffered = true;
+		try
+		{
+			if(await vscode.window.showErrorMessage('Claude CLI could not authenticate.','Login') === 'Login')
+				await vscode.commands.executeCommand('lmcli.login');
+		}
+		finally
+		{
+			loginOffered = false;
+		}
+	}
+
 	function saveShared() {
-		const shared = {lastTurn,usageReport: usageReport$.value,rateLimit: rateLimit$.value};
+		const shared = {lastTurn,auth,usageReport: usageReport$.value,rateLimit: rateLimit$.value};
 		lastSharedJson = JSON.stringify(shared);
 		void context.globalState.update(USAGE_STATE_KEY,shared);
 	}
@@ -1160,6 +1370,9 @@ async function activate(context) {
 		lastSharedJson = json;
 		/** @type {any} */
 		const s = shared;
+		// Before the usage fields: an account change clears the old account's readings.
+		if(s.auth && (s.auth.at ?? 0) > (auth?.at ?? 0))
+			applyAuth(s.auth);
 		if(s.lastTurn && (!lastTurn || (s.lastTurn.at ?? 0) >= (lastTurn.at ?? 0)))
 			lastTurn = s.lastTurn;
 		// Older versions stored the /usage reading as flat plan* fields.
@@ -1206,6 +1419,8 @@ async function activate(context) {
 		md.supportThemeIcons = true;
 
 		md.appendMarkdown('**$(pulse) Claude CLI**\n\n');
+		if(auth)
+			md.appendMarkdown(`$(account) ${escapeMd(accountText())}\n\n`);
 		if(lastTurn)
 		{
 			const t = lastTurn;
@@ -1320,21 +1535,34 @@ async function activate(context) {
 	// Both sources hold a latest snapshot and either may update first, so combineLatest re-merges on every emission.
 	const planSubscription = combineLatest([usageReport$,rateLimit$]).pipe(map(([report,limit]) => combinePlan(report,limit))).subscribe((combined) => {
 		plan = combined;
-		setModelQuota(plan.quota);
+		setModelQuota(plan.quota,rateLimit$.value?.info);
 		renderStatus();
 	});
-	context.subscriptions.push({dispose: () => planSubscription.unsubscribe()});
+	context.subscriptions.push({dispose: () => {
+		planSubscription.unsubscribe();
+		clearTimeout(rateLimitTimer);
+	}});
 
 	statusItem.command = 'lmcli.refreshUsage';
-	context.subscriptions.push(vscode.commands.registerCommand('lmcli.refreshUsage',() => refreshPlanUsage()));
+	// Auth first: an account change clears the usage readings.
+	context.subscriptions.push(vscode.commands.registerCommand('lmcli.refreshUsage',async () => {
+		await refreshAuth();
+		await refreshPlanUsage();
+	}));
+	context.subscriptions.push(vscode.commands.registerCommand('lmcli.login',async () => {
+		const outcome = await login();
+		void vscode.window.showInformationMessage(outcome);
+	}));
 	// globalState has no change event; reading it is an in-memory lookup.
 	const syncTimer = setInterval(loadShared,2000);
 	context.subscriptions.push({dispose: () => clearInterval(syncTimer)});
 	loadShared();
 	renderStatus();
-	// Another window may have refreshed moments ago; skip the CLI call while that data is fresh.
-	if(Date.now() - (usageReport$.value?.at ?? 0) > PLAN_FRESH_MS)
-		void refreshPlanUsage();
+	void refreshAuth().then(() => {
+		// Another window may have refreshed moments ago; skip the CLI call while that data is fresh.
+		if(Date.now() - (usageReport$.value?.at ?? 0) > PLAN_FRESH_MS)
+			return refreshPlanUsage();
+	});
 
 	/** @param {vscode.LanguageModelToolResultPart} part */
 	function toolResultContent(part) {
@@ -1408,6 +1636,30 @@ async function activate(context) {
 			/** @type {any[]} */
 			const blocks = [];
 			const command = CLI_COMMAND_RE.exec(messageText(messages,messages.length - 1))?.[1];
+			const toolCount = options.tools?.length ?? 0;
+			if(command === 'login')
+			{
+				// Tool-less requests may be Copilot's own (e.g. chat titles quoting the prompt); those must not open a browser.
+				if(toolCount === 0)
+				{
+					progress.report(new vscode.LanguageModelTextPart('Claude login: run "lmcli: Log In or Switch Claude Account" from the Command Palette.'));
+					return;
+				}
+				progress.report(new vscode.LanguageModelTextPart('Finish signing in in your browser.\n\n'));
+				const outcome = login();
+				const cancel = token.onCancellationRequested(() => cancelLogin?.());
+				try
+				{
+					progress.report(new vscode.LanguageModelTextPart(await outcome));
+				}
+				finally
+				{
+					cancel.dispose();
+				}
+				return;
+			}
+			// requestInitiator can't tell chat from utility calls (Copilot Chat sends both), so tool-less requests with no session count as background.
+			const background = toolCount === 0 && !resumeId && !command;
 			if(command)
 				appendText(blocks,`/${command}`);
 			// No known CLI session for this conversation: replay history as context in a fresh session.
@@ -1427,6 +1679,9 @@ async function activate(context) {
 					appendText(blocks,'\n\n');
 				appendMessageBlocks(messages,i,blocks);
 			}
+			// The system prompt is snapshotted per session, so a per-request requirement goes in the message.
+			if(toolCount > 0 && options.toolMode === vscode.LanguageModelChatToolMode.Required)
+				appendText(blocks,'\n\n(This request requires a tool call: respond by calling one of the available tools.)');
 			const input = JSON.stringify({type: 'user',message: {role: 'user',content: blocks}}) + '\n';
 
 			// Stop during a tool call leaves that run waiting with no token to cancel; end it before resuming its session.
@@ -1439,7 +1694,7 @@ async function activate(context) {
 			// stopRun kills the tree after 5s, so this wait is bounded.
 			await Promise.all(abandoned.map((old) => Promise.resolve(old.child).catch(() => {})));
 
-			const sessionArgs = resumeId ? ['--resume',resumeId] : ['--session-id',crypto.randomUUID()];
+			const sessionArgs = resumeId ? ['--resume',resumeId] : background ? ['--no-session-persistence'] : ['--session-id',crypto.randomUUID()];
 			// The CLI acts purely as the model: no built-in tools, only VS Code's tools via MCP.
 			const args = [
 				'-p',
@@ -1466,7 +1721,11 @@ async function activate(context) {
 				args.push('--effort',effort);
 			args.push(...extraArgs);
 
+			/** @type {any} */
+			const initiator = anyOptions.requestInitiator;
+			outputChannel.appendLine(`Request from ${initiator || 'editor'}: ${toolCount} tools${background ? ', background (session not saved)' : ''}`);
 			const run = startRun(cliPath,args,cwd,options.tools ?? [],resumeId);
+			run.ephemeral = background;
 			run.modelId = model.id;
 			run.windowKey = modelArg;
 			// stdin stays open so a stop can send an interrupt; it is closed once the result arrives.
